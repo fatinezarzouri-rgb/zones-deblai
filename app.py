@@ -1,6 +1,6 @@
 """Zones de déblai et pourcentages des formations — application Streamlit.
 
-Entrée : profils en long géotechniques (DWG, DXF, dossier ou ZIP) et légende facultative (PDF, DWG ou DXF).
+Entrée : profils en long géotechniques (DWG, DXF, dossier ou ZIP) et légende (PDF, PNG ou JPG).
 Sortie : un seul classeur Excel, une ligne par zone de déblai (PK début, PK fin, % de chaque formation).
 
 Le déblai est la surface entre le terrain naturel et la ligne projet, là où le terrain est au-dessus.
@@ -9,12 +9,14 @@ Les pourcentages sont des pourcentages de surface à l'axe, pas de volume.
 from __future__ import annotations
 
 import base64
+import difflib
 import hashlib
 import io
 import os
 import re
 import tarfile
 import tempfile
+import unicodedata
 import urllib.request
 import zipfile
 from collections import defaultdict
@@ -22,26 +24,27 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 import ezdxf
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pymupdf
+import pytesseract
 import streamlit as st
 from ezdxf import colors as dxf_colors
 from ezdxf import path as dxf_path
 from ezdxf import recover
-from matplotlib.patches import PathPatch
-from matplotlib.path import Path as MplPath
 from nodejs_wheel import node as call_node
+from PIL import Image, ImageFilter, ImageOps
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter as L
+from scipy import ndimage
+from scipy.optimize import linear_sum_assignment
 from shapely.geometry import LineString, MultiPolygon, Polygon, box
 from shapely.ops import linemerge, unary_union
 from shapely.validation import make_valid
 
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")  # Tesseract est bien plus rapide sur un seul fil
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-ENCRE, GRIS = "#1f2933", "#8a94a0"
 
 
 # ==================================================================
@@ -253,31 +256,15 @@ def lire_dxf(chemin) -> Profil:
 def _textes_a_droite(cadre, libelles):
     x0, y0, x1, y1 = cadre
     l = x1 - x0
-    mots = sorted((-y, x, t) for x, y, t in libelles if t and x1 - 0.1 * l <= x <= x1 + l and y0 <= y <= y1)
-    return " / ".join(t for *_, t in mots)
+    return joindre([t for *_, t in sorted(
+        (-y, x, t) for x, y, t in libelles if t and x1 - 0.1 * l <= x <= x1 + l and y0 <= y <= y1)])
 
 
-def cartouches(profil):
-    """Dessin qui ne contient qu'une légende : [(calque, couleur, nom)] de chaque cartouche hachuré."""
-    out = []
-    for f in profil.formations:
-        for p in contours(f.geom):
-            nom = _textes_a_droite(p.bounds, profil.libelles)
-            if nom:
-                out.append((f.calque, f.couleur, nom))
-                break
-    for l in profil.lignes:  # hachures décomposées en traits
-        if l.couleur in ("#ffffff", "#000000"):
-            continue
-        blocs = unary_union([box(*c.min(0), *c.max(0)).buffer(0.6 * max(np.ptp(c[:, 0]), np.ptp(c[:, 1])))
-                             for c in l.chaines]) if len(l.chaines) >= 5 else Polygon()
-        for g in contours(blocs):
-            pts = [c for c in l.chaines if g.intersects(LineString(c))]
-            if len(pts) >= 5:
-                q = np.vstack(pts)
-                nom = _textes_a_droite((*q.min(0), *q.max(0)), profil.libelles)
-                if nom:
-                    out.append((l.calque, l.couleur, nom))
+def joindre(lignes):
+    """Réunit les lignes d'un libellé ; « / » sépare deux noms, un simple espace suit une ligne coupée."""
+    out = ""
+    for t in lignes:
+        out += (" / " if out and t[:1].isupper() else " " if out else "") + t
     return out
 
 
@@ -508,15 +495,6 @@ def format_pk(pk):
     return f"{signe}{m // 1000}+{m % 1000:03d}"
 
 
-def lire_pk(texte):
-    """« 21+744 », « PK 21+744.5 » ou « 21744 » -> mètres."""
-    t = str(texte).upper().replace("PK", "").replace(" ", "").replace(",", ".")
-    if "+" in t:
-        km, m = t.split("+", 1)
-        return float(km) * 1000 + float(m)
-    return float(t)
-
-
 def contours(g):
     """Contours extérieurs et trous, pour le dessin."""
     polys = g.geoms if isinstance(g, MultiPolygon) else ([g] if g.geom_type == "Polygon" else [])
@@ -580,107 +558,249 @@ def _rvb(c):
     return tuple(int(c[k:k + 2], 16) for k in (1, 3, 5))
 
 
-def _proche(a, b):
-    return max(abs(u - v) for u, v in zip(a, b)) <= 24
+def _nom_a_droite(cadre, lignes):
+    """Texte placé juste à droite d'un cartouche. lignes : [((x0, y0, x1, y1), texte)]."""
+    x0, y0, x1, y1 = cadre
+    l, h = x1 - x0, y1 - y0
+    cand = [(q, t) for q, t in lignes if x1 - 0.2 * l <= q[0] <= x1 + 1.5 * max(l, h)
+            and y0 - 0.1 * h <= (q[1] + q[3]) / 2 <= y1 + 0.1 * h]
+    if not cand:
+        return ""
+    bord = min(q[0] for q, _ in cand)  # une seconde colonne de légende n'est pas reprise
+    haut = float(np.median([q[3] - q[1] for q, _ in cand]))
+    return joindre([t for _, t in sorted(((q[1], t) for q, t in cand if q[0] <= bord + max(3 * haut, 0.5 * l)))])
 
 
-def _lignes(page):
-    """Lignes de texte : (cadre, texte), les fragments voisins d'une même ligne étant réunis."""
-    frag = [(pymupdf.Rect(l["bbox"]), "".join(s["text"] for s in l["spans"]).strip())
-            for b in page.get_text("dict")["blocks"] for l in b.get("lines", [])]
-    return sorted(((r, t) for r, t in frag if t), key=lambda q: (round(q[0].y0), q[0].x0))
+def _lire_page_pdf(page):
+    """PDF vectoriel : [(couleur, nom)] à partir des dessins et des textes de la page."""
+    lignes = [(tuple(l["bbox"]), "".join(q["text"] for q in l["spans"]).strip())
+              for b in page.get_text("dict")["blocks"] for l in b.get("lines", [])]
+    lignes = [(r, " ".join(t.split())) for r, t in lignes if t]
+    if not lignes:
+        return []
+    vus = {}
+    for d in page.get_drawings():
+        coul = d.get("fill") or d.get("color")
+        if not coul or len(coul) != 3:
+            continue
+        rvb = tuple(round(255 * v) for v in coul)
+        if max(rvb) - min(rvb) < 30:  # noir, blanc, gris : cadres et traits
+            continue
+        r = pymupdf.Rect(d["rect"])
+        # Les traits d'une même hachure sont réunis en un seul cartouche.
+        for q in vus.setdefault(rvb, []):
+            if (q + (-6, -6, 6, 6)).intersects(r + (-0.1, -0.1, 0.1, 0.1)):
+                q.include_rect(r)
+                break
+        else:
+            vus[rvb].append(r)
+    aire = page.rect.width * page.rect.height
+    return [(rvb, nom) for rvb, cadres in vus.items() for r in cadres
+            if r.width >= 6 and r.height >= 4 and r.width * r.height < 0.05 * aire
+            and (nom := _nom_a_droite(tuple(r), lignes))]
 
 
-def _a_droite(cadre, lignes, exclus=()):
-    """Textes placés juste à droite d'un cadre, de haut en bas, dans sa hauteur."""
-    marge = max(3 * cadre.width, 60)
-    out = [(r.y0, r.x0, t) for r, t in lignes if t not in exclus
-           and cadre.x1 - 0.2 * cadre.width <= r.x0 <= cadre.x1 + marge
-           and cadre.y0 - 2 <= (r.y0 + r.y1) / 2 <= cadre.y1 + 2]
-    return " ".join(t for _, _, t in sorted(out))
+def _texte_du_cartouche(encre, cadre):
+    """Lit le libellé à droite d'un cartouche. encre : niveaux de gris, texte sombre sur fond blanc."""
+    x0, y0, x1, y1 = cadre
+    l, h = x1 - x0, y1 - y0
+    marge, bord = round(0.12 * h), max(3, round(0.06 * l))
+    haut = max(0, y0 - marge)
+    zone = encre[haut:y1 + marge + 1, x1 + 1:x1 + 1 + 8 * max(l, h)].copy()
+    if zone.shape[1] < 3 * bord:
+        return ""
+    noir = zone < 255 - 0.4 * (255 - int(zone.min()))
+    # Lignes de texte : bandes horizontales d'encre, sans tenir compte du trait du cadre, collé au texte.
+    n_col = noir[:, bord:]
+    utile = n_col[:, :max(2 * l, 3 * h)]
+    bandes, _ = ndimage.label(utile.any(1))
+    hauteurs = [b[0].stop - b[0].start for b in ndimage.find_objects(bandes)]
+    if not hauteurs or max(hauteurs) < 5:
+        return ""
+    taille = float(np.median([v for v in hauteurs if v > 0.4 * max(hauteurs)]))
+    texte = np.zeros(len(noir), bool)
+    for (b,), v in zip(ndimage.find_objects(bandes), hauteurs):
+        centre = haut + (b.start + b.stop) / 2
+        if v > 0.25 * taille and y0 - 0.05 * h <= centre <= y1 + 0.05 * h:
+            texte[max(b.start - 1, 0):b.stop + 1] = True
+    if not texte.any():
+        return ""
+    cadre_col = np.nonzero(noir[marge:marge + h, :bord].mean(0) > 0.8)[0]  # trait vertical du cadre
+    zone[~texte] = 255
+    # Un grand vide marque la fin du libellé : au-delà commence une autre colonne de la légende.
+    vide, fin, vu = 0, zone.shape[1], False
+    for j, plein in enumerate((zone < 255 - 0.4 * (255 - int(zone.min())))[:, bord:].any(0), bord):
+        vide = 0 if plein else vide + 1
+        vu = vu or plein
+        if (vu and vide > 0.9 * taille) or vide > 3 * taille:
+            fin = j
+            break
+    if not vu:
+        return ""
+    zone = zone[:, :fin].astype(float)
+    blanc = np.quantile(zone[texte], 0.9)  # fond ramené au blanc, texte au noir
+    zone = (np.clip((zone - zone.min()) / max(blanc - zone.min(), 1), 0, 1) * 255).astype(np.uint8)
+    lignes = []
+    rangs, _ = ndimage.label(texte)
+    for (b,) in ndimage.find_objects(rangs):
+        ligne, essais = zone[b], []
+        sans = ligne.copy()
+        if len(cadre_col):
+            c = cadre_col[-1] + 1
+            sans[:, :c] = 255
+            if (ligne[:, c:c + max(2, bord // 2)] < 128).any(0).all():  # le cadre touche le premier caractère
+                essais.append(ligne)
+        essais.append(sans)
+        # Lecture retenue : la plus sûre, sans perdre de lettres. 1.6 : écritures étroites d'AutoCAD.
+        lus = [_ocr(z, 40 / taille, etire) for z in essais for etire in (1.0, 1.6)]
+        note, lu = max(lus, key=lambda q: q[0] * len(q[1]))
+        if lu and note < 75:
+            return ""  # libellé illisible : il sera demandé plutôt que deviné
+        lignes.append(lu)
+    return joindre([t for t in lignes if t])
 
 
-def lire_legende_dessin(profil, calques):
-    """Même résultat que `lire_legende_pdf`, à partir d'un dessin DWG ou DXF."""
-    codes = {}
-    for x, y, t in profil.libelles:
-        for c in calques:
-            m = re.match(rf"[\s\W]*{re.escape(c)}(?![\w])\s*[:=–—-]+\s*(.+)", t) if c != "0" else None
-            if m:
-                codes.setdefault(c, m[1].strip())
-    if profil.legende:  # profil complet dont la légende est titrée : on ne lit que celle-ci
-        cart = [(f.calque, f.couleur, profil.legende[f.cle]) for f in profil.formations if f.cle in profil.legende]
-    else:
-        cart = cartouches(profil)
-    return codes, [(_rvb(k), n) for _, k, n in cart], {(c, k): n for c, k, n in cart}
+def _ocr(zone, k, etire):
+    """(confiance moyenne, texte) lu par Tesseract."""
+    img = Image.fromarray(zone)
+    img = img.resize((max(1, round(img.width * k * etire)), max(1, round(img.height * k))), Image.LANCZOS)
+    d = pytesseract.image_to_data(ImageOps.expand(img, 30, 255), lang="fra", config="--psm 6",
+                                  output_type=pytesseract.Output.DICT)
+    lignes, notes = defaultdict(list), []
+    for b, p, q, t, c in zip(d["block_num"], d["par_num"], d["line_num"], d["text"], d["conf"]):
+        if float(c) >= 20 and re.search(r"\w", t):
+            lignes[b, p, q].append(t.strip())
+            notes += [float(c)] * len(t.strip())
+    texte = " ".join(" ".join(m).strip(" |[]{}_") for m in lignes.values())
+    if any(float(c) < 45 and len(re.findall(r"[^\W\d]", t)) >= 4 for t, c in zip(d["text"], d["conf"])):
+        return 1.0, texte  # un mot entier est illisible
+    return (float(np.mean(notes)) if notes else 0.0), texte
 
 
-def lire_legende_pdf(contenu: bytes, calques):
-    """Renvoie (codes, cartouches, texte_present) : {calque: nom} et [(rvb, nom)]."""
-    codes, cartouches, texte = {}, [], False
-    calques = [c for c in calques if c != "0"]
+def _lire_image(img, couleurs):
+    """Légende en image : [(couleur du cartouche, nom)], pour les cartouches proches des couleurs cherchées."""
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    k = min(max(1.0, 2400 / img.width), 4.0)
+    if k > 1:
+        img = img.resize((round(img.width * k), round(img.height * k)), Image.LANCZOS)
+    img.thumbnail((4000, 4000))
+    gris = np.asarray(img.convert("L"))
+    encre = 255 - gris if np.median(gris) < 128 else gris  # fond sombre d'AutoCAD
+    # Un léger flou rend leur couleur aux traits fins abîmés par la compression JPG.
+    a = np.asarray(img.filter(ImageFilter.GaussianBlur(img.width / 1600))).astype(np.int16)
+    fond = np.median(a.reshape(-1, 3), axis=0)
+    ecart = a - fond
+    norme = np.sqrt((ecart ** 2).sum(-1))
+    vif = (norme > 25) & (np.ptp(ecart, axis=-1) > 22)
+    larg = max(5, round(0.012 * img.width))
+    out = []
+    # Chaque pixel coloré va à la couleur de dessin dont la direction, depuis le fond, est la plus proche :
+    # un trait fin mélangé au fond garde sa direction même s'il perd son intensité.
+    cibles = np.array([_rvb(c) for c in couleurs], float) - fond
+    dirs = cibles / np.linalg.norm(cibles, axis=1, keepdims=True)
+    ys, xs = np.nonzero(vif)
+    if not len(ys) or not len(dirs):
+        return out
+    cos = (ecart[ys, xs] / norme[ys, xs][:, None]) @ dirs.T
+    choix, ok = cos.argmax(1), cos.max(1) > 0.97
+    for i in range(len(dirs)):
+        m = np.zeros(vif.shape, bool)
+        sel = ok & (choix == i)
+        m[ys[sel], xs[sel]] = True
+        blocs, _ = ndimage.label(ndimage.binary_dilation(m, np.ones((3, 3)), iterations=larg))
+        for j, (sy, sx) in enumerate(ndimage.find_objects(blocs), 1):
+            dedans = m[sy, sx] & (blocs[sy, sx] == j)
+            if dedans.sum() < 0.01 * dedans.size:
+                continue
+            yy, xx = np.nonzero(dedans)
+            r = (sx.start + xx.min(), sy.start + yy.min(), sx.start + xx.max(), sy.start + yy.max())
+            l, h = r[2] - r[0], r[3] - r[1]
+            if l < 0.015 * img.width or h < 0.008 * img.width or l * h > 0.15 * vif.size or l > 8 * h or h > 4 * l:
+                continue
+            if any(min(r[2], q[2]) > max(r[0], q[0]) and min(r[3], q[3]) > max(r[1], q[1]) for _, q, _ in out):
+                continue  # même cartouche déjà vu avec une couleur voisine
+            # Moyenne de l'intérieur du cartouche : elle garde la teinte exacte malgré les traits fins et le JPG.
+            m1, m2 = round(0.1 * l), round(0.12 * h)
+            teinte = ecart[r[1] + m2:r[3] - m2 + 1, r[0] + m1:r[2] - m1 + 1].reshape(-1, 3).mean(0)
+            force = np.linalg.norm(teinte)
+            if force < 1:
+                continue
+            c = int((dirs @ (teinte / force)).argmax())
+            rvb = tuple(fond + teinte / force * np.linalg.norm(cibles[c]))
+            out.append((rvb, r, l * h))
+    grand = max((q[2] for q in out), default=0)  # les petits symboles (sondages, nappe) ne sont pas des formations
+    return [(rvb, nom) for rvb, r, s in out if s > 0.3 * grand and (nom := _texte_du_cartouche(encre, r))]
+
+
+def lire_legende(nom, contenu: bytes, couleurs):
+    """[(couleur, nom)] de chaque cartouche d'une légende PDF, PNG ou JPG."""
+    if not nom.lower().endswith(".pdf"):
+        return _lire_image(Image.open(io.BytesIO(contenu)), couleurs)
+    out = []
     with pymupdf.open(stream=contenu, filetype="pdf") as doc:
         for page in doc:
-            lignes = _lignes(page)
-            texte = texte or bool(lignes)
-            for r, t in lignes:
-                for c in calques:
-                    m = re.match(rf"[\s\W]*{re.escape(c)}(?![\w])\s*[:=–—-]*\s*(.*)", t)
-                    if m and c not in codes:
-                        nom = m[1].strip() or _a_droite(r, lignes, exclus=calques)
-                        if nom:
-                            codes[c] = nom
-            aire = page.rect.width * page.rect.height
-            vus = {}
-            for d in page.get_drawings():
-                coul = d.get("fill") or d.get("color")
-                if not coul or len(coul) != 3:
-                    continue
-                rvb = tuple(round(255 * v) for v in coul)
-                if max(rvb) - min(rvb) < 30:  # noir, blanc, gris : cadres et traits
-                    continue
-                r = pymupdf.Rect(d["rect"])
-                # Les traits d'une même hachure sont réunis en un seul cartouche.
-                for q in vus.setdefault(rvb, []):
-                    if (q + (-6, -6, 6, 6)).intersects(r + (-0.1, -0.1, 0.1, 0.1)):
-                        q.include_rect(r)
-                        break
-                else:
-                    vus[rvb].append(r)
-            for rvb, cadres in vus.items():
-                for r in cadres:
-                    if r.width >= 6 and r.height >= 4 and r.width * r.height < 0.05 * aire:
-                        nom = _a_droite(r, lignes)
-                        if nom:
-                            cartouches.append((rvb, nom))
-    return codes, cartouches, texte
+            lus = _lire_page_pdf(page)
+            if not lus:  # page scannée, ou textes dessinés en traits
+                p = page.get_pixmap(dpi=min(200, int(72 * 5000 / max(page.rect.width, page.rect.height))))
+                lus = _lire_image(Image.frombytes("RGB", (p.width, p.height), p.samples), couleurs)
+            out += lus
+    return out
 
 
-def nommer(formations, codes, cartouches, exacts=None, source="légende"):
-    """formations : {(calque, couleur)}. Renvoie {(calque, couleur): (nom, source)}.
+def corriger(nom, textes):
+    """Rétablit l'orthographe d'un libellé lu dans une image si le même texte est écrit dans les dessins."""
+    propres = {t for t in textes if len(t) > 3 and re.search(r"[^\W\d]{3}", t)}
+    out = []
+    for partie in nom.split(" / "):
+        mots, i, lu = partie.split(), 0, []
+        while i < len(mots):  # le libellé peut réunir plusieurs lignes du dessin
+            choix = (0.0, mots[i], i + 1)
+            for k in range(len(mots), i, -1):
+                morceau = " ".join(mots[i:k])
+                for t in difflib.get_close_matches(morceau, propres, 1, 0.8):
+                    r = difflib.SequenceMatcher(None, morceau, t).ratio()
+                    if (r + 0.02 * (k - i)) > choix[0]:
+                        choix = (r + 0.02 * (k - i), t.strip(), k)
+            lu.append(choix[1])
+            i = choix[2]
+        out.append(" ".join(lu))
+    return " / ".join(out)
 
-    exacts : noms des cartouches dessinés avec le même calque et la même couleur (légende DWG).
+
+def nommer(formations, cartouches, seuil=24.0, seuil_doute=50.0):
+    """Associe les cartouches aux formations {(calque, couleur)} : {(calque, couleur): (nom, sûr)}.
+
+    Chaque cartouche ne sert qu'une fois. Au-delà de `seuil`, la ressemblance est douteuse (image JPG
+    compressée, couleur différente) : le nom est proposé, à vérifier. Une couleur portée par deux
+    calques n'est pas tranchée.
     """
-    exacts = exacts or {}
+    couleurs = sorted({k for _, k in formations})
+    uniques = {}
+    for rvb, nom in cartouches:
+        uniques.setdefault(nom, rvb)
+    noms = list(uniques)
+    if not couleurs or not noms:
+        return {}
+    d = np.array([[np.linalg.norm(np.subtract(_rvb(c), uniques[n])) for n in noms] for c in couleurs])
+    par_couleur = {couleurs[i]: (noms[j], bool(d[i, j] <= seuil))
+                   for i, j in zip(*linear_sum_assignment(np.minimum(d, 200))) if d[i, j] <= seuil_doute}
     out = {}
     for calque, coul in formations:
-        if calque in codes:
-            out[calque, coul] = (codes[calque], f"{source} (code)")
-            continue
-        if (calque, coul) in exacts:
-            out[calque, coul] = (exacts[calque, coul], f"{source} (calque et couleur)")
-            continue
-        noms = {n for rvb, n in cartouches if _proche(rvb, _rvb(coul))}
-        rivaux = {c for c, k in formations if _proche(_rvb(k), _rvb(coul))}
-        if len(noms) == 1 and len(rivaux) == 1:
-            out[calque, coul] = (noms.pop(), f"{source} (couleur)")
+        if coul in par_couleur and len({c for c, k in formations if k == coul}) == 1:
+            out[calque, coul] = par_couleur[coul]
+    # Un même calque dessiné dans une autre couleur sur un autre plan garde le même nom.
+    for calque, coul in formations:
+        memes = {n for (c, _), (n, sur) in out.items() if c == calque and sur}
+        if calque != "0" and len(memes) == 1 and not out.get((calque, coul), ("", False))[1]:
+            out[calque, coul] = (memes.pop(), True)
     return out
+
 
 # ==================================================================
 # 4. Traitement de plusieurs dessins
 # ==================================================================
 
-EXTENSIONS = (".dwg", ".dxf", ".pdf")
+EXTENSIONS = (".dwg", ".dxf", ".pdf", ".png", ".jpg", ".jpeg")
 
 
 @dataclass
@@ -695,7 +815,6 @@ class Dessin:
     deblai: object = None
     zones: list = field(default_factory=list)       # (nom, pk début, pk fin)
     formations: list = field(default_factory=list)  # objets Formation retenus
-    controle: dict = field(default_factory=dict)
     alertes: list = field(default_factory=list)
     erreur: str = ""
 
@@ -728,10 +847,8 @@ def analyser(fichier, profil, ecart=20.0, lmin=20.0) -> Dessin:
         return d
     i, ci = deviner(profil.lignes, *TERRAIN)
     j, cj = deviner(profil.lignes, *PROJET)
-    d.controle = {"Terrain naturel": f"{profil.lignes[i].calque} (reconnu par : {ci})",
-                  "Ligne projet": f"{profil.lignes[j].calque} (reconnue par : {cj})"}
     if i == j or "défaut" in (ci, cj):
-        d.erreur = "Terrain naturel ou ligne projet non reconnus. Utilisez « Un dessin en détail »."
+        d.erreur = "Terrain naturel ou ligne projet non reconnus. Renommez leurs calques, par exemple « TN » et « PROJET »."
         return d
     try:
         d.tn, d.proj = Ligne(profil.lignes[i].chaines), Ligne(profil.lignes[j].chaines)
@@ -751,7 +868,6 @@ def analyser(fichier, profil, ecart=20.0, lmin=20.0) -> Dessin:
     if abs(exag - round(exag)) < 0.01 * exag:
         exag = round(exag)
         d.ech_y = abs(d.a) / exag
-    d.controle |= {"Étiquettes PK lues": len(profil.reperes), "Exagération verticale": exag}
     etendue = float(np.ptp([d.tn.xmin, d.tn.xmax]))
     grandes = {(f.calque, f.motif) for f in profil.formations
                if f.source == "hachure" and not est_symbole(f, etendue)}
@@ -767,34 +883,35 @@ def cle(f):
 
 
 def noms_des_dessins(dessins):
-    """Noms lus dans la légende d'un dessin, étendus aux autres dessins par le calque."""
+    """Noms lus dans la légende dessinée d'un DWG, étendus aux autres dessins par le calque."""
     par_cle, par_calque = {}, defaultdict(set)
     for d in dessins:
         for f in d.formations:
             if f.cle in d.profil.legende:
-                nom = d.profil.legende[f.cle]
-                par_cle.setdefault(cle(f), (nom, f"légende de {d.fichier}"))
-                par_calque[f.calque].add((nom, f"légende de {d.fichier}"))
+                par_cle.setdefault(cle(f), d.profil.legende[f.cle])
+                par_calque[f.calque].add(d.profil.legende[f.cle])
     out = {}
-    for d in dessins:
-        for f in d.formations:
-            k = cle(f)
-            if k in par_cle:
-                out[k] = par_cle[k]
-            elif f.calque != "0" and len({n for n, _ in par_calque[f.calque]}) == 1:
-                out[k] = next(iter(par_calque[f.calque]))
+    for k in {cle(f) for d in dessins for f in d.formations}:
+        if k in par_cle:
+            out[k] = par_cle[k]
+        elif k[0] != "0" and len(par_calque[k[0]]) == 1:
+            out[k] = next(iter(par_calque[k[0]]))
     return out
 
 
 def utiles(d):
-    """Formations qui touchent réellement une zone de déblai."""
-    return [f for f in d.formations if f.geom.intersection(d.deblai).area > 1e-6 * max(d.deblai.area, 1e-12)]
+    """Formations réellement présentes dans le déblai (plus de 0,05 % de sa surface)."""
+    return [f for f in d.formations if f.geom.intersection(d.deblai).area > 5e-4 * max(d.deblai.area, 1e-12)]
 
 
 def hauteur_max(d, debut, fin):
-    x = np.linspace(*sorted(((debut - d.b) / d.a, (fin - d.b) / d.a)), 2000)
-    h = (d.tn(x) - d.proj(x)) * d.ech_y
-    return max(float(np.nanmax(h)), 0.0) if not np.isnan(h).all() else 0.0
+    """Hauteur maximale de déblai (m) et son PK."""
+    x0, x1 = sorted(((debut - d.b) / d.a, (fin - d.b) / d.a))
+    x = np.concatenate([d.tn.abscisses(), d.proj.abscisses(), np.linspace(x0, x1, 2000)])
+    x = np.unique(x[(x >= x0) & (x <= x1)])
+    h = np.nan_to_num((d.tn(x) - d.proj(x)) * d.ech_y, nan=-np.inf)
+    i = int(h.argmax())
+    return max(float(h[i]), 0.0), float(d.a * x[i] + d.b)
 
 
 def resultats(dessins, noms):
@@ -803,15 +920,17 @@ def resultats(dessins, noms):
     for d in dessins:
         if d.erreur or not d.zones:
             continue
-        res, recouv = repartition(d.deblai, [(noms.get(cle(f), f.calque), f.geom) for f in d.formations],
+        res, recouv = repartition(d.deblai, [(noms.get(cle(f), f.calque), f.geom) for f in utiles(d)],
                                       d.zones, d.a, d.b, d.ech_y)
-        d.controle["Superposition de formations"] = recouv
+        if recouv > 0.01:
+            d.alertes.append(f"Des hachures se superposent sur {recouv:.0%} du déblai.")
         cotes = {n for n, *_ in d.profil.deblais}
         for r in res:
             if r["total"] <= 0:
                 d.alertes.append(f"{r['zone']} est coté en déblai mais le terrain n'y dépasse pas le projet.")
                 continue
-            out.append(r | {"fichiers": [d.fichier], "hmax": hauteur_max(d, r["debut"], r["fin"]),
+            h, pk_h = hauteur_max(d, r["debut"], r["fin"])
+            out.append(r | {"fichiers": [d.fichier], "hmax": h, "pk_hmax": pk_h,
                             "origine": "coté sur le dessin" if r["zone"] in cotes else "détecté",
                             "bords": d.limites})
     out.sort(key=lambda r: (r["debut"], r["fin"]))
@@ -833,7 +952,8 @@ def _raccorder(zones, tol=1.0):
                 p["zone"], p["origine"] = z["zone"], z["origine"]
             p["total"] += z["total"]
             p["fin"], p["bords"] = z["fin"], z["bords"]
-            p["hmax"] = max(p["hmax"], z["hmax"])
+            if z["hmax"] > p["hmax"]:
+                p["hmax"], p["pk_hmax"] = z["hmax"], z["pk_hmax"]
             p["fichiers"] = p["fichiers"] + z["fichiers"]
             if p["origine"] == "détecté":
                 p["zone"] = f"D{round((p['debut'] + p['fin']) / 20):d}"
@@ -850,183 +970,66 @@ def _raccorder(zones, tol=1.0):
 # ==================================================================
 
 TETE = PatternFill("solid", fgColor="1F3A4D")
-TRAIT = Border(bottom=Side(style="thin", color="D0D5DA"))
+FIN = Side(style="thin", color="000000")
+BORDURE = Border(left=FIN, right=FIN, top=FIN, bottom=FIN)
 
 
-def _entete(ws, ligne, titres):
+def tableau(zones, noms):
+    """(titres, lignes) du tableau : une ligne par zone de déblai, puis l'ensemble s'il y en a plusieurs."""
+    remarques = any(z["remarque"] for z in zones)
+    titres = ["Fichier", "Déblai", "PK début", "PK fin", "Longueur (m)", "Hauteur max (m)",
+              "PK hauteur max", *noms, "Total"] + ["Remarque"] * remarques
+    lignes = []
+    for z in zones:
+        parts = [z["surfaces"].get(n, 0.0) / z["total"] for n in noms]
+        lignes.append([" + ".join(z["fichiers"]), z["zone"], format_pk(z["debut"]), format_pk(z["fin"]),
+                       z["fin"] - z["debut"], z["hmax"], format_pk(z["pk_hmax"]), *parts, sum(parts)]
+                      + [z["remarque"]] * remarques)
+    if len(zones) > 1:
+        total, haut = sum(z["total"] for z in zones), max(zones, key=lambda z: z["hmax"])
+        parts = [sum(z["surfaces"].get(n, 0.0) for z in zones) / total for n in noms]
+        lignes.append(["Ensemble", "", "", "", sum(z["fin"] - z["debut"] for z in zones), haut["hmax"],
+                       format_pk(haut["pk_hmax"]), *parts, sum(parts)] + [""] * remarques)
+    return titres, lignes
+
+
+def classeur(zones, noms) -> bytes:
+    """Classeur d'une seule feuille : le tableau des zones de déblai, avec bordures."""
+    titres, lignes = tableau(zones, noms)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Zones de déblai"
     for j, t in enumerate(titres, 1):
-        c = ws.cell(ligne, j, t)
+        c = ws.cell(1, j, t)
         c.font, c.fill = Font(bold=True, color="FFFFFF"), TETE
-        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    ws.row_dimensions[ligne].height = 32
-
-
-def classeur(resultats, noms, hypotheses) -> bytes:
-    wb = Workbook()
-    wp, ws = wb.active, wb.create_sheet("Surfaces")
-    wp.title = "Pourcentages"
-    fixe = ["Déblai", "PK début", "PK fin", "Longueur (m)"]
-    n, nf = len(resultats), len(noms)
-    prem, der, tot = 4, 3 + n, 4 + n
-    ws["A1"] = "Surface de chaque formation dans le déblai (m², profil en long)"
-    wp["A1"] = "Répartition des formations par déblai (% de la surface sur le profil en long)"
-    for w in (ws, wp):
-        w["A1"].font = Font(bold=True, size=13)
-    _entete(ws, 3, fixe + list(noms) + ["Total (m²)"])
-    _entete(wp, 3, fixe + list(noms) + ["Total (%)"])
-    for i, r in enumerate(resultats, prem):
-        ws.cell(i, 1, r["zone"])
-        ws.cell(i, 2, format_pk(r["debut"]))
-        ws.cell(i, 3, format_pk(r["fin"]))
-        ws.cell(i, 4, r["fin"] - r["debut"])
-        for j, nom in enumerate(noms, 5):
-            ws.cell(i, j, r["surfaces"].get(nom, 0.0))
-    ws.cell(tot, 1, "Ensemble")
-    for j in range(4, 5 + nf):
-        ws.cell(tot, j, f"=SUM({L(j)}{prem}:{L(j)}{der})")
-    ct = L(5 + nf)
-    for i in range(prem, tot + 1):
-        ws.cell(i, 5 + nf, f"=SUM(E{i}:{L(4 + nf)}{i})")
-        for j in range(1, 5):
-            wp.cell(i, j, f"=Surfaces!{L(j)}{i}" if not (i == tot and j in (2, 3)) else None)
-        for j in range(5, 5 + nf):
-            wp.cell(i, j, f"=IF(Surfaces!${ct}{i}=0,0,Surfaces!{L(j)}{i}/Surfaces!${ct}{i})")
-        wp.cell(i, 5 + nf, f"=SUM(E{i}:{L(4 + nf)}{i})")
-        for w, fmt in ((ws, "#,##0"), (wp, "0.0%")):
-            for j in range(1, 6 + nf):
-                c = w.cell(i, j)
-                c.border = TRAIT
-                if j >= 4:
-                    c.number_format = "#,##0" if j == 4 else fmt
-                if i == tot or j == 5 + nf:
-                    c.font = Font(bold=True)
-    for w in (ws, wp):
-        w.freeze_panes = "B4"
-        for j in range(1, 6 + nf):
-            w.column_dimensions[L(j)].width = 14 if j <= 4 else 18
-    wh = wb.create_sheet("Hypothèses")
-    _entete(wh, 1, ["Paramètre", "Valeur"])
-    for k, v in hypotheses:
-        wh.append([k, v])
-    wh.column_dimensions["A"].width, wh.column_dimensions["B"].width = 38, 90
-    for row in wh.iter_rows(min_row=2):
-        row[1].alignment = Alignment(wrap_text=True, vertical="top", horizontal="left")
+    for i, l in enumerate(lignes, 2):
+        for j, v in enumerate(l, 1):
+            c = ws.cell(i, j, v)
+            c.number_format = {5: "#,##0", 6: "0.0"}.get(j, "0.0%" if isinstance(v, float) else "General")
+            if l[0] == "Ensemble":
+                c.font = Font(bold=True)
+    for ligne in ws.iter_rows():
+        for c in ligne:
+            c.border = BORDURE
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    ws.row_dimensions[1].height = 48
+    for j, t in enumerate(titres, 1):
+        ws.column_dimensions[L(j)].width = 24 if j == 1 else 40 if t == "Remarque" else 13 if j <= 7 else 18
+    ws.freeze_panes = "C2"
+    ws.page_setup.orientation, ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = "landscape", 1, 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
 
-
-def classeur_lot(zones, noms, formations, controles) -> bytes:
-    """Classeur unique d'un dossier.
-
-    zones      : lignes de `resultats`
-    noms       : formations, dans l'ordre des colonnes
-    formations : [(nom, calque, couleur, source du nom)]
-    controles  : [(fichier, rubrique, valeur)]
-    """
-    wb = Workbook()
-    wz, ws = wb.active, wb.create_sheet("Surfaces (m²)")
-    wz.title = "Zones de déblai"
-    fixe = ["Fichier", "Déblai", "PK début", "PK fin", "Longueur (m)", "Hauteur max (m)"]
-    nb, nf, prem = len(fixe), len(noms), 4
-    der, tot = prem + len(zones) - 1, prem + len(zones)
-    c1, cn, ct = L(nb + 1), L(nb + nf), L(nb + nf + 1)
-    wz["A1"] = "Pourcentage de chaque formation par zone de déblai (surface sur le profil en long, à l'axe)"
-    ws["A1"] = "Surface de chaque formation dans le déblai (m², profil en long)"
-    for w in (wz, ws):
-        w["A1"].font = Font(bold=True, size=13)
-    _entete(wz, 3, fixe + list(noms) + ["Total", "Surface (m²)", "Origine", "Remarque"])
-    _entete(ws, 3, fixe + list(noms) + ["Total (m²)"])
-    for i, z in enumerate(zones, prem):
-        base = [" + ".join(z["fichiers"]), z["zone"], format_pk(z["debut"]), format_pk(z["fin"]),
-                z["fin"] - z["debut"], z["hmax"]]
-        for j, v in enumerate(base, 1):
-            ws.cell(i, j, v)
-            wz.cell(i, j, v)
-        for j, n in enumerate(noms, nb + 1):
-            ws.cell(i, j, z["surfaces"].get(n, 0.0))
-        wz.cell(i, nb + nf + 3, z["origine"])
-        wz.cell(i, nb + nf + 4, z["remarque"])
-    for w in (ws, wz):
-        w.cell(tot, 1, "Ensemble")
-        w.cell(tot, 5, f"=SUM(E{prem}:E{der})")
-        w.cell(tot, 6, f"=MAX(F{prem}:F{der})")
-    for j in range(nb + 1, nb + nf + 1):
-        ws.cell(tot, j, f"=SUM({L(j)}{prem}:{L(j)}{der})")
-    f = "'Surfaces (m²)'!"
-    for i in range(prem, tot + 1):
-        ws.cell(i, nb + nf + 1, f"=SUM({c1}{i}:{cn}{i})")
-        for j in range(nb + 1, nb + nf + 1):
-            wz.cell(i, j, f"=IF({f}${ct}{i}=0,0,{f}{L(j)}{i}/{f}${ct}{i})").number_format = "0.0%"
-        wz.cell(i, nb + nf + 1, f"=SUM({c1}{i}:{cn}{i})").number_format = "0.0%"
-        wz.cell(i, nb + nf + 2, f"={f}{ct}{i}").number_format = "#,##0"
-        for w in (ws, wz):
-            w.cell(i, 5).number_format = "#,##0"
-            w.cell(i, 6).number_format = "0.0"
-            for c in w[i]:
-                c.border = TRAIT
-                if i == tot:
-                    c.font = Font(bold=True)
-        for j in range(nb + 1, nb + nf + 2):
-            ws.cell(i, j).number_format = "#,##0"
-    for w in (ws, wz):
-        w.freeze_panes = "E4"
-        w.row_dimensions[3].height = 62
-        for j in range(1, w.max_column + 1):
-            w.column_dimensions[L(j)].width = {1: 26, 2: 11, 3: 11, 4: 11, 5: 11, 6: 11}.get(j, 17)
-        w.page_setup.orientation, w.page_setup.fitToWidth, w.page_setup.fitToHeight = "landscape", 1, 0
-        w.sheet_properties.pageSetUpPr.fitToPage = True
-    wz.column_dimensions[L(nb + nf + 4)].width = 40
-    wf = wb.create_sheet("Formations")
-    _entete(wf, 1, ["Nom", "Calque", "Couleur", "Origine du nom"])
-    for q in formations:
-        wf.append(list(q))
-    wc = wb.create_sheet("Contrôle")
-    _entete(wc, 1, ["Fichier", "Rubrique", "Valeur"])
-    for q in controles:
-        wc.append(list(q))
-    for w, larg in ((wf, (45, 22, 12, 45)), (wc, (28, 32, 100))):
-        w.freeze_panes = "A2"
-        for j, v in enumerate(larg, 1):
-            w.column_dimensions[L(j)].width = v
-        for row in w.iter_rows(min_row=2):
-            for c in row:
-                c.alignment = Alignment(wrap_text=True, vertical="top", horizontal="left")
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
 
 # ==================================================================
-# 6. Interface : dossier de dessins
+# 6. Interface
 # ==================================================================
 
 @st.cache_resource(show_spinner="Lecture du dessin…", max_entries=60)
 def charger(_contenu: bytes, empreinte: str, extension: str):
     return lire_dessin(_contenu, extension)
-
-
-def dessiner(ax, g, vers_pk, **style):
-    a, b = vers_pk
-    for p in contours(g):
-        pts, codes = [], []
-        for anneau in (p.exterior, *p.interiors):
-            c = [(a * x + b, y) for x, y, *_ in anneau.coords]
-            pts += c
-            codes += [MplPath.MOVETO] + [MplPath.LINETO] * (len(c) - 2) + [MplPath.CLOSEPOLY]
-        ax.add_patch(PathPatch(MplPath(pts, codes), **style))
-
-
-def epurer(ax):
-    for cote in ("top", "right"):
-        ax.spines[cote].set_visible(False)
-    for cote in ("left", "bottom"):
-        ax.spines[cote].set_color(GRIS)
-    ax.tick_params(colors=ENCRE, labelsize=8)
-
-
-def _est_legende(nom):
-    n = nom.lower().replace("é", "e").replace("e\u0301", "e")
-    return n.endswith(".pdf") or "legend" in n
 
 
 def _lire(fichiers):
@@ -1043,81 +1046,66 @@ def _lire(fichiers):
     return lus, erreurs
 
 
-def _noms_legende(legendes, formations):
-    """Noms tirés des fichiers de légende (PDF, DWG ou DXF)."""
-    noms, calques = {}, {c for c, _ in formations}
+def _noms_legende(legendes, formations, couleurs, textes):
+    """Noms lus dans les légendes PDF, PNG ou JPG."""
+    cartouches = []
     for nom, contenu in legendes:
         try:
-            if nom.lower().endswith(".pdf"):
-                codes, cart, texte = lire_legende_pdf(contenu, calques)
-                exacts = {}
-                if not texte:
-                    st.warning(f"{nom} est une image scannée, sans texte lisible. Saisissez les noms ci-dessous.")
-            else:
-                profil = charger(contenu, hashlib.md5(contenu).hexdigest(), Path(nom).suffix.lower())
-                codes, cart, exacts = lire_legende_dessin(profil, calques)
+            lus = lire_cartouches(contenu, hashlib.md5(contenu).hexdigest(), nom, tuple(sorted(couleurs)))
         except Exception as exc:
-            st.warning(f"Légende {nom} illisible : {exc}")
+            st.error(f"Légende {nom} illisible : {exc}")
             continue
-        for k, v in nommer(formations, codes, cart, exacts, nom).items():
-            noms.setdefault(k, v)
-    return noms
+        if not lus:
+            st.warning(f"Aucune formation reconnue dans la légende {nom}.")
+        cartouches += [(rvb, corriger(t, textes)) for rvb, t in lus]
+    return nommer(formations, cartouches)
 
 
-def mode_dossier():
-    st.subheader("1. Fichiers")
-    dossier = st.toggle("Choisir un dossier entier", value=False,
-                        help="Sinon, sélectionnez un ou plusieurs fichiers, ou un ZIP.")
+@st.cache_data(show_spinner="Lecture de la légende…", max_entries=20)
+def lire_cartouches(_contenu: bytes, empreinte: str, nom: str, couleurs: tuple):
+    return [(tuple(map(float, rvb)), t) for rvb, t in lire_legende(nom, _contenu, couleurs)]
+
+
+def interface():
+    dossier = st.toggle("Choisir un dossier entier", value=False)
     c1, c2 = st.columns(2)
+    types = ["dwg", "dxf", "zip"]
+    images = ["pdf", "png", "jpg", "jpeg"]
     depots = c1.file_uploader("Dossier des profils" if dossier else "Profils en long (DWG, DXF ou ZIP)",
-                              type=["dwg", "dxf", "pdf", "zip"], key=f"profils{dossier}",
+                              type=types + images if dossier else types, key=f"profils{dossier}",
                               accept_multiple_files="directory" if dossier else True)
-    legs = c2.file_uploader("Légende (PDF, DWG ou DXF), facultative", type=["pdf", "dwg", "dxf"],
-                            accept_multiple_files=True)
+    legs = c2.file_uploader("Légende (PDF, PNG ou JPG)", type=images, accept_multiple_files=True)
     if not depots:
-        st.info("Déposez les profils en long. La légende peut aussi se trouver dans le dossier : tout PDF, "
-                "ou un dessin dont le nom contient « légende ».")
         return
     try:
         fichiers = deplier([(f.name, f.getvalue()) for f in depots])
     except Exception as exc:
         st.error(f"Archive ZIP illisible : {exc}")
         return
-    legendes = [(f.name, f.getvalue()) for f in legs] + [q for q in fichiers if _est_legende(q[0])]
-    lus, erreurs = _lire([q for q in fichiers if not _est_legende(q[0])])
-
-    with st.expander("Réglages de détection"):
-        z = st.columns(2)
-        ecart = z[0].number_input("Regrouper les zones séparées de moins de (m)", value=20.0, min_value=0.0)
-        lmin = z[1].number_input("Ignorer les zones plus courtes que (m)", value=20.0, min_value=0.0)
-    dessins = [analyser(n, p, ecart, lmin) for n, p in lus]
+    est_dessin = lambda n: n.lower().endswith((".dwg", ".dxf"))
+    # Dans un dossier, seuls les PDF et images nommés « légende » sont lus comme légende, sauf s'il n'y en a qu'un.
+    autres = [q for q in fichiers if not est_dessin(q[0])]
+    nommes = [q for q in autres if "legende" in _sans_accent(q[0])]
+    legendes = [(f.name, f.getvalue()) for f in legs] or nommes or (autres if len(autres) == 1 else [])
+    lus, erreurs = _lire([q for q in fichiers if est_dessin(q[0])])
+    dessins = [analyser(n, p) for n, p in lus]
     erreurs |= {d.fichier: d.erreur for d in dessins if d.erreur}
     for nom, e in erreurs.items():
         st.error(f"{nom} : {e}")
     bons = [d for d in dessins if not d.erreur]
-    if not bons:
-        st.error("Aucun profil exploitable dans ces fichiers.")
-        return
 
-    st.subheader("2. Noms des formations")
-    formations = {}
-    for d in bons:
-        for f in utiles(d):
-            formations.setdefault(cle(f), []).append(d.fichier)
-    toutes = {cle(f) for d in bons for f in d.formations}
-    trouves = noms_des_dessins(bons) | _noms_legende(legendes, toutes)
-    st.caption("Seules les formations présentes dans un déblai sont listées. Corrigez un nom si besoin ; deux "
-               "lignes portant le même nom sont additionnées.")
-    base = pd.DataFrame([{"Nom": f"{k[0]} : {trouves[k][0]}" if k in trouves else k[0], "Calque": k[0],
-                          "Couleur": k[1], "Origine du nom": trouves[k][1] if k in trouves else "calque, à compléter",
-                          "Dessins": ", ".join(v)} for k, v in sorted(formations.items())],
-                        columns=["Nom", "Calque", "Couleur", "Origine du nom", "Dessins"])
-    sig = hashlib.md5(base.to_csv().encode()).hexdigest()
-    choix = st.data_editor(base, hide_index=True, width="stretch", key=f"noms{sig}",
-                           disabled=["Calque", "Couleur", "Origine du nom", "Dessins"])
-    noms = {(r["Calque"], r["Couleur"]): str(r["Nom"] or "").strip() or r["Calque"] for _, r in choix.iterrows()}
+    formations = {cle(f) for d in bons for f in utiles(d)}
+    couleurs = {f.couleur for d in bons for f in d.formations}
+    trouves = {k: (v, True) for k, v in noms_des_dessins(bons).items() if k in formations}
+    if legendes and formations:
+        textes = {" ".join(t.split()) for d in bons for *_, t in d.profil.libelles}
+        for k, (nom, sur) in _noms_legende(legendes, formations, couleurs, textes).items():
+            # Le texte écrit dans le DWG est exact : il prime sur une lecture douteuse ou presque identique.
+            ecrit = trouves[k][0] if k in trouves else ""
+            if not ecrit or (sur and difflib.SequenceMatcher(None, nom, ecrit).ratio() < 0.5):
+                trouves[k] = (nom, sur)
+    noms = _saisir_noms(formations, trouves)
 
-    st.subheader("3. Zones de déblai")
     zones = resultats(bons, noms)
     for d in bons:
         for a in d.alertes:
@@ -1126,308 +1114,57 @@ def mode_dossier():
             st.info(f"{d.fichier} : aucun déblai, le projet reste au-dessus du terrain.")
     if not zones:
         return
-    colonnes = [n for n in dict.fromkeys(noms.values()) if any(z["surfaces"].get(n, 0) > 0 for z in zones)]
-    if any(z["surfaces"].get(NON_ATTRIBUE, 0) > 0 for z in zones):
+    presents = {n for z in zones for n, v in z["surfaces"].items() if v > 0}
+    colonnes = sorted(presents - {NON_ATTRIBUE}, key=lambda n: -sum(z["surfaces"].get(n, 0) for z in zones))
+    if NON_ATTRIBUE in presents:
         colonnes.append(NON_ATTRIBUE)
         st.warning("Une partie du déblai n'est couverte par aucune hachure : colonne « Non attribué ».")
-    st.dataframe(pd.DataFrame([{
-        "Fichier": " + ".join(z["fichiers"]), "Déblai": z["zone"], "PK début": format_pk(z["debut"]),
-        "PK fin": format_pk(z["fin"]), "Longueur (m)": z["fin"] - z["debut"],
-        **{n: 100 * z["surfaces"].get(n, 0) / z["total"] for n in colonnes},
-        "Surface (m²)": z["total"], "Origine": z["origine"], "Remarque": z["remarque"]} for z in zones]),
-        hide_index=True, width="stretch", column_config={
-            **{n: st.column_config.NumberColumn(format="%.1f %%") for n in colonnes},
-            "Longueur (m)": st.column_config.NumberColumn(format="%.0f"),
-            "Surface (m²)": st.column_config.NumberColumn(format="%.0f")})
-    st.caption(f"{len(zones)} zone(s) dans {len(bons)} dessin(s). Pourcentages de surface à l'axe, pas de volume.")
+    titres, lignes = tableau(zones, colonnes)
+    df = pd.DataFrame(lignes, columns=titres)
+    st.dataframe(df.style.format({"Longueur (m)": "{:.0f}", "Hauteur max (m)": "{:.1f}",
+                                  **{n: "{:.1%}" for n in [*colonnes, "Total"]}}), hide_index=True, width="stretch")
+    st.caption("Pourcentages de surface sur le profil en long, pas de volume.")
+    st.download_button("Télécharger l'Excel", classeur(zones, colonnes), "zones_deblai.xlsx", XLSX, type="primary")
 
-    controles = [(d.fichier, k, f"{v:.2%}" if k.startswith("Superposition") else v)
-                 for d in bons for k, v in (d.controle | {"Zones de déblai": len(d.zones)}).items()]
-    controles += [(d.fichier, "Alerte", a) for d in bons for a in d.alertes]
-    controles += [(n, "Non traité", e) for n, e in erreurs.items()]
-    controles += [(n, "Légende", "Fichier utilisé comme légende") for n, _ in legendes]
-    controles.append(("Tous", "Limite", "Pourcentages de surface à l'axe du profil en long, et non de volume"))
-    lignes = [(noms[k], *k, trouves[k][1] if k in trouves else "calque") for k in noms]
-    st.download_button("Télécharger l'Excel de toutes les zones", classeur_lot(zones, colonnes, lignes, controles),
-                       "zones_deblai.xlsx", XLSX, type="primary")
+
+def _saisir_noms(formations, trouves):
+    """Affiche la couleur et le nom de chaque formation ; un nom absent ou douteux est signalé."""
+    # Une formation dessinée dans deux couleurs, mais de même calque et de même nom, n'est montrée qu'une fois.
+    groupes = {}
+    for k in sorted(formations):
+        groupes.setdefault((k[0], trouves[k][0]) if k in trouves else k, []).append(k)
+    if groupes:
+        st.markdown("**Formations en déblai**")
+    if any(k not in trouves for k in formations):
+        st.warning("Un nom n'a pas été trouvé dans la légende : écrivez-le sous sa couleur.")
+    if any(not sur for _, sur in trouves.values()):
+        st.warning("Un nom est à vérifier : sa couleur dans la légende diffère de celle du dessin.")
+    noms, cols = {}, st.columns(4)
+    for i, cles in enumerate(groupes.values()):
+        nom, sur = trouves.get(cles[0], ("", False))
+        with cols[i % 4]:
+            st.markdown(f'<div style="height:14px;border:1px solid #888;background:{cles[0][1]}"></div>',
+                        unsafe_allow_html=True)
+            etiquette = "Nom" if sur else "Nom à vérifier" if nom else "Nom à écrire"
+            saisi = st.text_input(etiquette, value=nom, key=f"nom{cles[0]}{nom}").strip()
+        for k in cles:
+            noms[k] = saisi or f"Formation {i + 1} sans nom"
+    return noms
+
+
+def _sans_accent(t):
+    return unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode().lower()
+
 
 # ==================================================================
-# 7. Interface : un dessin en détail
-# ==================================================================
-
-def mode_detail():
-    # ---------------------------------------------------------------- 1. fichier
-    st.subheader("1. Profil en long")
-    fichier = st.file_uploader("Fichier DWG ou DXF", type=["dwg", "dxf"])
-    if fichier is None:
-        st.info("Déposez le profil en long pour commencer.")
-        st.stop()
-    contenu = fichier.getvalue()
-    empreinte = hashlib.md5(contenu).hexdigest()
-    try:
-        profil = charger(contenu, empreinte, Path(fichier.name).suffix.lower())
-    except Exception as exc:
-        st.error(f"Fichier illisible : {exc}")
-        st.stop()
-    for a_ in profil.avertissements:
-        st.warning(a_)
-    if not profil.lignes or not profil.formations:
-        st.error("Le dessin ne contient pas à la fois des lignes et des formations hachurées.")
-        st.stop()
-
-    # ---------------------------------------------------------------- 2. lignes et calage
-    st.subheader("2. Lignes et calage")
-    c1, c2 = st.columns(2)
-    idx = range(len(profil.lignes))
-    nom_ligne = lambda i: profil.lignes[i].nom
-    i_tn = c1.selectbox("Terrain naturel", idx, format_func=nom_ligne, key=f"tn{empreinte}",
-                        index=deviner(profil.lignes, *TERRAIN)[0])
-    i_pr = c2.selectbox("Ligne projet", idx, format_func=nom_ligne, key=f"pr{empreinte}",
-                        index=deviner(profil.lignes, *PROJET)[0])
-    if i_tn == i_pr:
-        st.error("Choisissez deux lignes différentes pour le terrain naturel et le projet.")
-        st.stop()
-
-    cal = caler_pk(profil.reperes)
-    if cal:
-        st.caption(f"Calage PK proposé d'après {len(profil.reperes)} étiquettes « PK » du dessin "
-                   f"(écart médian {cal[2]:.0f} m, dû au décalage des textes). À vérifier sur le profil ci-dessous.")
-    else:
-        st.warning("Aucun calage PK trouvé dans les textes : saisissez deux points, sinon les PK affichés "
-                   "sont les abscisses du dessin. Les pourcentages, eux, n'en dépendent pas.")
-    a0, b0 = cal[:2] if cal else (1.0, 0.0)
-    xs_l = profil.lignes[i_tn].chaines[0][:, 0]
-    xg, xd = float(xs_l.min()), float(xs_l.max())
-    c = st.columns(5)
-    x1 = c[0].number_input("X du point 1", value=xg, format="%.3f", key=f"x1{empreinte}{i_tn}")
-    p1 = c[1].text_input("PK du point 1", value=format_pk(a0 * xg + b0), key=f"p1{empreinte}{i_tn}")
-    x2 = c[2].number_input("X du point 2", value=xd, format="%.3f", key=f"x2{empreinte}{i_tn}")
-    p2 = c[3].text_input("PK du point 2", value=format_pk(a0 * xd + b0), key=f"p2{empreinte}{i_tn}")
-    exag0 = round(abs(a0) / profil.ech_y, 2) if profil.ech_y else 1.0
-    if abs(exag0 - round(exag0)) < 0.01 * exag0:
-        exag0 = float(round(exag0))  # la position des textes n'est pas exacte
-    exag = c[4].number_input("Exagération verticale", value=max(exag0, 0.01), min_value=0.01, key=f"ex{empreinte}",
-                             help="Échelle des hauteurs / échelle des longueurs, par exemple 10 pour un profil "
-                                  "1/1000 – 1/100. Change les m², pas les pourcentages.")
-    try:
-        k1, k2 = lire_pk(p1), lire_pk(p2)
-        a = (k2 - k1) / (x2 - x1)
-        if a == 0:
-            raise ZeroDivisionError
-        b = k1 - a * x1
-    except (ValueError, ZeroDivisionError):
-        st.error("Calage invalide : il faut deux X et deux PK différents, par exemple 21+744.")
-        st.stop()
-
-    fenetre = None
-    with st.expander("Le dessin contient plusieurs profils"):
-        if st.checkbox("Limiter le calcul à une fenêtre du dessin", key=f"f{empreinte}"):
-            pts = [q for i in (i_tn, i_pr) for q in profil.lignes[i].chaines]
-            f = st.columns(4)
-            fenetre = tuple(f[j].number_input(t, value=float(v), key=f"f{j}{empreinte}") for j, (t, v) in enumerate((
-                ("X min", min(q[:, 0].min() for q in pts)), ("X max", max(q[:, 0].max() for q in pts)),
-                ("Y min", min(q[:, 1].min() for q in pts)), ("Y max", max(q[:, 1].max() for q in pts)))))
-
-    # ---------------------------------------------------------------- 3. formations
-    st.subheader("3. Formations")
-    st.caption("Donnez un nom à chaque formation. Deux lignes portant le même nom sont additionnées. "
-               "En cas de superposition, la ligne la plus haute du tableau l'emporte.")
-    hach = any(f.source == "hachure" for f in profil.formations)
-
-
-    def nom_initial(f):
-        """Libellé de la légende si elle existe, sinon nom du calque, complété par le motif ou la couleur si le calque porte plusieurs formations."""
-        for g in [f, *profil.formations]:  # une petite tache prend le nom de sa formation
-            if g.cle in profil.legende and (g.calque, g.motif) == (f.calque, f.motif):
-                return f"{f.calque} : {profil.legende[g.cle]}"
-        freres = [g for g in profil.formations if g.calque == f.calque]
-        if len(freres) == 1:
-            return f.calque
-        suffixe = [f.couleur] if len({g.couleur for g in freres}) > 1 else []
-        suffixe += [f.motif] if f.motif and len({g.motif for g in freres}) > 1 else []
-        return " ".join([f.calque, *suffixe])
-
-
-    grandes = {(f.calque, f.motif) for f in profil.formations if not est_symbole(f, xd - xg)}
-    base = pd.DataFrame([{
-        "Utiliser": (f.calque, f.motif) in grandes and (f.source == "hachure" or not hach),
-        "Nom": nom_initial(f),
-        "Calque": f.calque, "Couleur": f.couleur, "Motif": f.motif, "Type": f.source} for f in profil.formations])
-    choix = st.data_editor(base, hide_index=True, width="stretch", key=f"form{empreinte}",
-                           disabled=["Calque", "Couleur", "Motif", "Type"])
-    actives = [(str(r.Nom).strip() or r.Calque, profil.formations[i].geom, r.Couleur)
-               for i, r in enumerate(choix.itertuples()) if r.Utiliser]
-    if not actives:
-        st.error("Cochez au moins une formation.")
-        st.stop()
-
-    # ---------------------------------------------------------------- 4. zones
-    try:
-        tn = Ligne(profil.lignes[i_tn].chaines, fenetre)
-        proj = Ligne(profil.lignes[i_pr].chaines, fenetre)
-        deblai, limites = surface_deblai(tn, proj)
-    except ValueError as exc:
-        st.error(str(exc))
-        st.stop()
-
-    st.subheader("4. Zones de déblai")
-    z = st.columns(2)
-    ecart = z[0].number_input("Regrouper les zones séparées de moins de (m)", value=20.0, min_value=0.0)
-    lmin = z[1].number_input("Ignorer les zones plus courtes que (m)", value=20.0, min_value=0.0)
-    officiels = [(n, *sorted((a * u + b, a * v + b))) for n, u, v in profil.deblais]
-    auto = completer_zones(officiels, zones_deblai(limites, a, b, lmin, ecart))
-    if officiels:
-        st.caption(f"{len(officiels)} déblai(s) lu(s) dans les cotations du dessin.")
-    st.caption("Les autres zones sont détectées là où le terrain est au-dessus du projet. Vous pouvez corriger les noms et "
-               "les PK, ajouter ou supprimer des lignes.")
-    sig = hashlib.md5(repr((empreinte, auto)).encode()).hexdigest()
-    tab = st.data_editor(
-        pd.DataFrame([(n, format_pk(d), format_pk(f)) for n, d, f in auto],
-                     columns=["Déblai", "PK début", "PK fin"], dtype=str),
-        num_rows="dynamic", hide_index=True, width="stretch", key=f"zones{sig}")
-    exact = {(n, format_pk(d), format_pk(f)): (d, f) for n, d, f in auto}
-    zones = []
-    for r in tab.itertuples(index=False):
-        if any(pd.isna(v) or not str(v).strip() for v in r):
-            continue
-        try:
-            d, f = exact.get(tuple(r)) or sorted((lire_pk(r[1]), lire_pk(r[2])))
-            zones.append((str(r[0]), d, f))
-        except ValueError:
-            st.error(f"PK illisible pour {r[0]} : utilisez la forme 21+744.")
-            st.stop()
-    if not zones:
-        st.error("Aucune zone de déblai : le projet est partout au-dessus du terrain. Vérifiez que le terrain et le projet n'ont pas été inversés.")
-        st.stop()
-    ordre = sorted(zones, key=lambda q: q[1])
-    if any(v[1] < u[2] - 0.5 for u, v in zip(ordre, ordre[1:])):
-        st.warning("Des zones se chevauchent : la ligne « Ensemble » compte deux fois la partie commune.")
-
-    res, recouv = repartition(deblai, [(n, g) for n, g, _ in actives], zones, a, b, abs(a) / exag)
-
-    # ---------------------------------------------------------------- 5. résultats
-    st.subheader("5. Résultats")
-    noms = list(dict.fromkeys(n for n, _, _ in actives))
-    noms = [n for n in noms if any(r["surfaces"].get(n, 0) > 0 for r in res)]
-    if any(r["surfaces"].get(NON_ATTRIBUE, 0) > 0 for r in res):
-        noms.append(NON_ATTRIBUE)
-    couleurs = {n: coul for n, _, coul in reversed(actives)}
-    couleurs = {n: "#b8bec6" if c.lower() == "#ffffff" else c for n, c in couleurs.items()}  # blanc invisible ici
-    couleurs[NON_ATTRIBUE] = "#d5dae0"
-    # Deux formations de même couleur dans le dessin sont distinguées par une trame.
-    trames, deja = {}, {}
-    for n in couleurs:
-        rang = deja.get(couleurs[n], 0)
-        trames[n] = ("", "////", "....", "xxxx", "----")[rang % 5]
-        deja[couleurs[n]] = rang + 1
-
-    total = sum(r["total"] for r in res)
-    ens = {n: sum(r["surfaces"].get(n, 0) for r in res) for n in noms}
-    if total <= 0:
-        st.error("Les zones saisies ne contiennent aucun déblai.")
-        st.stop()
-    if ens.get(NON_ATTRIBUE, 0) > 0.01 * total:
-        st.warning(f"{ens[NON_ATTRIBUE] / total:.1%} du déblai n'est couvert par aucune formation cochée.")
-    if recouv > 0.01:
-        st.warning(f"Des formations se superposent sur {recouv:.1%} du déblai : vérifiez celles qui sont cochées.")
-
-    pct = pd.DataFrame([{"Déblai": r["zone"], "PK début": format_pk(r["debut"]), "PK fin": format_pk(r["fin"]),
-                         **{n: 100 * r["surfaces"].get(n, 0) / r["total"] if r["total"] else 0 for n in noms},
-                         "Surface (m²)": r["total"]} for r in res]
-                       + [{"Déblai": "Ensemble", "PK début": "", "PK fin": "",
-                           **{n: 100 * v / total for n, v in ens.items()}, "Surface (m²)": total}])
-    st.dataframe(pct, hide_index=True, width="stretch", column_config={
-        **{n: st.column_config.NumberColumn(format="%.1f %%") for n in noms},
-        "Surface (m²)": st.column_config.NumberColumn(format="%.0f")})
-    if exag == 1 and not profil.ech_y:
-        st.caption("Les m² supposent un profil sans exagération verticale. Si le vôtre en a une, saisissez-la à "
-                   "l'étape 2 ; les pourcentages ne changent pas.")
-    st.caption("Pourcentages de surface sur le profil en long, à l'axe. Ce ne sont pas des pourcentages de volume : "
-               "ils n'en sont une approximation que si la largeur du déblai et les couches varient peu en travers.")
-
-    fig, ax = plt.subplots(figsize=(13, 4.2))
-    xa, xb = sorted(((zones[0][1] - b) / a, (zones[0][2] - b) / a))
-    for _, d, f in zones:
-        u, v = sorted(((d - b) / a, (f - b) / a))
-        xa, xb = min(xa, u), max(xb, v)
-    marge = 0.04 * (xb - xa)
-    xx = pd.Series(sorted(set(tn.abscisses()) | set(proj.abscisses())))
-    xx = xx[(xx >= xa - marge) & (xx <= xb + marge)].to_numpy()
-    yt, yp = tn(xx), proj(xx)
-    ymin, ymax = pd.Series([*yt, *yp]).min(), pd.Series([*yt, *yp]).max()
-    dy = 0.15 * (ymax - ymin)
-    cadre = box(xa - marge, ymin - dy, xb + marge, ymax + dy)
-    for n, g, _ in reversed(actives):
-        dessiner(ax, g.intersection(cadre), (a, b), facecolor=couleurs[n], alpha=0.25, lw=0)
-        for _, d, f in zones:
-            u, v = sorted(((d - b) / a, (f - b) / a))
-            coupe = g.intersection(deblai).intersection(box(u, ymin - dy, v, ymax + dy))
-            dessiner(ax, coupe, (a, b), facecolor=couleurs[n], hatch=trames[n], edgecolor="white", lw=0)
-    ax.plot(a * xx + b, yt, color="#128a3a", lw=1.6, label="Terrain naturel")
-    ax.plot(a * xx + b, yp, color="#1f4fd8", lw=1.6, label="Ligne projet")
-    for n, d, f in zones:
-        ax.axvspan(d, f, ymin=0, ymax=0.012, color=ENCRE)
-        ax.text((d + f) / 2, ymax + 0.9 * dy, n, ha="center", va="top", fontsize=9, color=ENCRE)
-    ax.set_xlim(*sorted((a * (xa - marge) + b, a * (xb + marge) + b)))
-    ax.set_ylim(ymin - dy, ymax + dy)
-    ax.xaxis.set_major_formatter(lambda v, _: format_pk(v))
-    ax.set_xlabel("PK", fontsize=8, color=ENCRE)
-    ax.set_ylabel("Y du dessin", fontsize=8, color=ENCRE)
-    ax.set_title("Partie en déblai en couleurs vives, le reste du profil estompé", loc="left", fontsize=10, color=ENCRE)
-    ax.legend(frameon=False, fontsize=8, loc="lower right")
-    epurer(ax)
-    fig.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
-
-    fig, ax = plt.subplots(figsize=(13, 0.9 + 0.42 * len(pct)))
-    etiq = list(pct["Déblai"])
-    gauche = [0.0] * len(pct)
-    for n in noms:
-        ax.barh(range(len(pct)), pct[n], left=gauche, height=0.6, color=couleurs[n], hatch=trames[n], edgecolor="white",
-                lw=2, label=n)
-        rvb = [int(couleurs[n][k:k + 2], 16) for k in (1, 3, 5)]
-        clair = 0.299 * rvb[0] + 0.587 * rvb[1] + 0.114 * rvb[2] > 140
-        for i, v in enumerate(pct[n]):
-            if v >= 5:
-                ax.text(gauche[i] + v / 2, i, f"{v:.0f} %", ha="center", va="center", fontsize=8,
-                        color=ENCRE if clair else "white")
-            gauche[i] += v
-    ax.set_yticks(range(len(pct)), etiq)
-    ax.invert_yaxis()
-    ax.set_xlim(0, 100)
-    ax.xaxis.set_major_formatter(lambda v, _: f"{v:.0f} %")
-    ax.legend(frameon=False, fontsize=8, ncols=min(len(noms), 6), loc="lower left", bbox_to_anchor=(0, 1))
-    epurer(ax)
-    fig.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
-
-    hypo = [
-        ("Fichier", fichier.name),
-        ("Terrain naturel", profil.lignes[i_tn].nom), ("Ligne projet", profil.lignes[i_pr].nom),
-        ("Calage", f"X = {x1:g} au PK {p1} ; X = {x2:g} au PK {p2}"), ("Exagération verticale", exag),
-        ("Déblai", "Surface entre le terrain naturel et la ligne projet, là où le terrain est au-dessus"),
-        ("Formations superposées", f"{recouv:.2%} du déblai ; la formation placée la plus haut dans la liste l'emporte"),
-        ("Limite", "Pourcentages de surface à l'axe du profil en long, et non de volume"),
-    ]
-    st.download_button("Télécharger le classeur Excel", classeur(res, noms, hypo), "formations_deblai.xlsx", XLSX,
-                       type="primary")
-
-# ==================================================================
-# 8. Page
+# 7. Page
 # ==================================================================
 
 def main():
     st.set_page_config(page_title="Zones de déblai", page_icon="⛰️", layout="wide")
     st.title("Zones de déblai et formations")
     st.caption("PK début, PK fin et pourcentage de chaque formation, pour chaque zone de déblai.")
-    mode = st.segmented_control("Mode", ["Dossier de dessins", "Un dessin en détail"],
-                                default="Dossier de dessins", label_visibility="collapsed")
-    if mode == "Un dessin en détail":
-        mode_detail()
-    else:
-        mode_dossier()
+    interface()
 
 
 if __name__ == "__main__":
