@@ -1,0 +1,9 @@
+streamlit>=1.50
+pandas>=2.1
+numpy>=1.24
+matplotlib>=3.8
+openpyxl>=3.1
+ezdxf>=1.3
+shapely>=2.0
+pymupdf>=1.24
+nodejs-wheel-binaries>=20
